@@ -150,7 +150,10 @@ func run(cfg WrapcheckConfig) func(*analysis.Pass) (interface{}, error) {
 					return true
 				}
 
-				if len(ret.Results) < 1 {
+				if len(ret.Results) == 0 {
+					for _, call := range bareReturnCalls(pass, parents, ret) {
+						reportUnwrapped(pass, call, ret.Return, cfg, ignoreSigRegexp, ignoreInterfaceRegexps, ignorePackageGlobs)
+					}
 					return true
 				}
 
@@ -365,6 +368,79 @@ func isFromOtherPkg(pass *analysis.Pass, sel *ast.SelectorExpr, pkgGlobs []globM
 	}
 
 	return true
+}
+
+// bareReturnCalls recognizes assignments immediately followed by a bare return
+// in the same block. Do not infer values across branches or deferred calls.
+func bareReturnCalls(pass *analysis.Pass, parents []ast.Node, ret *ast.ReturnStmt) []*ast.CallExpr {
+	block, ok := parents[len(parents)-2].(*ast.BlockStmt)
+	if !ok {
+		return nil
+	}
+	var assign *ast.AssignStmt
+	for i, stmt := range block.List {
+		if stmt == ret && i > 0 {
+			assign, _ = block.List[i-1].(*ast.AssignStmt)
+			break
+		}
+	}
+	if assign == nil {
+		return nil
+	}
+	for _, lhs := range assign.Lhs {
+		if _, ok := lhs.(*ast.Ident); !ok {
+			// An indirect assignment may overwrite the named result.
+			return nil
+		}
+	}
+
+	for i := len(parents) - 1; i >= 0; i-- {
+		var sig *types.Signature
+		var body *ast.BlockStmt
+		switch fn := parents[i].(type) {
+		case *ast.FuncDecl:
+			sig, _ = pass.TypesInfo.TypeOf(fn.Name).(*types.Signature)
+			body = fn.Body
+		case *ast.FuncLit:
+			sig, _ = pass.TypesInfo.TypeOf(fn).(*types.Signature)
+			body = fn.Body
+		default:
+			continue
+		}
+		if sig == nil || sig.Results().Len() == 0 {
+			return nil
+		}
+		for n := range ast.Preorder(body) {
+			if _, ok := n.(*ast.DeferStmt); ok {
+				return nil
+			}
+		}
+
+		var calls []*ast.CallExpr
+		for result := range sig.Results().Variables() {
+			if !isError(result.Type()) || !types.AssignableTo(errorType, result.Type()) {
+				continue
+			}
+			for i := len(assign.Lhs) - 1; i >= 0; i-- {
+				if pass.TypesInfo.ObjectOf(assign.Lhs[i].(*ast.Ident)) != result {
+					continue
+				}
+				rhs := assign.Rhs[0]
+				if len(assign.Rhs) > 1 {
+					rhs = assign.Rhs[i]
+				}
+				if call, ok := rhs.(*ast.CallExpr); ok {
+					calls = append(calls, call)
+					if len(assign.Rhs) == 1 {
+						return calls
+					}
+				}
+				break
+			}
+		}
+		return calls
+	}
+	return nil
 }
 
 // prevErrAssign traverses the AST of a file looking for the most recent
