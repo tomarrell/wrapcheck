@@ -160,13 +160,17 @@ func run(cfg WrapcheckConfig) func(*analysis.Pass) (interface{}, error) {
 					// to handle it by checking the return params of the function.
 					retFn, ok := expr.(*ast.CallExpr)
 					if ok {
-						// If you go up, and the parent is a FuncLit, then don't report an
-						// error as you are in an anonymous function. If you are inside a
-						// FuncDecl, then continue as normal.
+						// Check direct returns in callbacks passed to a wrapper, just as
+						// we check errors assigned to a variable before returning.
 						for i := len(parents) - 1; i > 0; i-- {
-							if _, ok := parents[i].(*ast.FuncLit); ok {
-								return true
-							} else if _, ok := parents[i].(*ast.FuncDecl); ok {
+							if lit, ok := parents[i].(*ast.FuncLit); ok {
+								call, ok := parents[i-1].(*ast.CallExpr)
+								if !ok || call.Fun == lit {
+									return true
+								}
+								break
+							}
+							if _, ok := parents[i].(*ast.FuncDecl); ok {
 								break
 							}
 						}
